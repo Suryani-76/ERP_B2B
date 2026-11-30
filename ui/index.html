@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>B2B Buyer Portal — PureDairy</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="/shared/api.js"></script>
+</head>
+<body class="bg-slate-50 text-slate-800 min-h-screen">
+  <header class="bg-indigo-700 text-white px-6 py-4 flex justify-between items-center">
+    <div>
+      <h1 class="text-xl font-bold">PureDairy — B2B Buyer Portal</h1>
+      <p class="text-xs text-indigo-100" id="userBadge">Not signed in</p>
+    </div>
+    <a href="/" class="text-xs bg-indigo-800 px-3 py-1.5 rounded hover:bg-indigo-900">← All Portals</a>
+  </header>
+
+  <main class="max-w-6xl mx-auto p-6 space-y-6">
+    <div class="grid md:grid-cols-2 gap-6">
+      <section class="bg-white p-5 rounded-xl border border-slate-200">
+        <h2 class="font-semibold mb-3">1. B2B Login (Demo: 9000000002 / 1234)</h2>
+        <div class="flex gap-2 mb-2">
+          <input id="mobile" value="9000000002" class="border rounded px-3 py-1.5 text-sm flex-1" />
+          <button onclick="requestOtp()" class="bg-indigo-600 text-white px-3 py-1.5 rounded text-sm">Send OTP</button>
+        </div>
+        <div class="flex gap-2">
+          <input id="otp" value="1234" class="border rounded px-3 py-1.5 text-sm flex-1" />
+          <button onclick="verifyOtp()" class="bg-emerald-600 text-white px-3 py-1.5 rounded text-sm">Login</button>
+        </div>
+        <p id="authMsg" class="text-xs text-slate-500 mt-2"></p>
+      </section>
+
+      <section class="bg-white p-5 rounded-xl border border-slate-200">
+        <h2 class="font-semibold mb-3">2. Business & Credit Summary</h2>
+        <div id="bizSummary" class="text-xs text-slate-600">Sign in to view KYC & credit limits.</div>
+      </section>
+    </div>
+
+    <div class="grid md:grid-cols-3 gap-6">
+      <section class="md:col-span-2 bg-white p-5 rounded-xl border border-slate-200">
+        <h2 class="font-semibold mb-3">3. Contract Price List</h2>
+        <div id="b2bCatalog" class="space-y-2 text-xs"></div>
+      </section>
+
+      <section class="bg-white p-5 rounded-xl border border-slate-200 space-y-3">
+        <h2 class="font-semibold">4. Bulk PO Order</h2>
+        <input id="poNumber" value="PO-HS-2026-01" class="w-full border rounded px-3 py-1.5 text-sm" placeholder="PO Number" />
+        <input id="variantId" type="number" value="1" class="w-full border rounded px-3 py-1.5 text-sm" placeholder="Variant ID" />
+        <input id="qty" type="number" value="10" class="w-full border rounded px-3 py-1.5 text-sm" placeholder="Quantity" />
+        <select id="payMethod" class="w-full border rounded px-2 py-1.5 text-sm">
+          <option value="credit">Approved Credit Terms</option>
+          <option value="online">Online Payment</option>
+        </select>
+        <button onclick="placeBulkOrder()" class="w-full bg-indigo-600 text-white py-2 rounded text-sm font-medium">Submit Bulk PO</button>
+        <p id="orderMsg" class="text-xs text-emerald-700"></p>
+      </section>
+    </div>
+
+    <div class="grid md:grid-cols-2 gap-6">
+      <section class="bg-white p-5 rounded-xl border border-slate-200">
+        <h2 class="font-semibold mb-3">5. B2B Orders</h2>
+        <div id="b2bOrders" class="space-y-2 text-xs"></div>
+      </section>
+      <section class="bg-white p-5 rounded-xl border border-slate-200">
+        <h2 class="font-semibold mb-3">6. Invoices & Ledger</h2>
+        <div id="b2bLedger" class="space-y-2 text-xs"></div>
+      </section>
+    </div>
+  </main>
+
+  <script src="/b2b/ui/app.js"></script>
+</body>
+</html>
