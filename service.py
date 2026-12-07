@@ -1,11 +1,12 @@
-"""Business logic for B2B Buyer Portal (KYC enforcement, contract pricing, PO, credit blocking)."""
+"""Business logic for B2B Buyer Portal (KYC, contract pricing, PO, approvals, credit, templates)."""
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
 from b2b.schemas import B2BBulkOrderRequest
 from db.models import (
+    B2BApprovalRequest,
     Branch,
     Business,
     CreditProfile,
@@ -16,6 +17,8 @@ from db.models import (
     Payment,
     User,
 )
+from domain.rules import calculate_line_totals, compute_earliest_delivery_date
+from shared.config import settings
 from shared.security import record_audit
 from shared.services import (
     allocate_fefo_batch,
@@ -23,6 +26,7 @@ from shared.services import (
     generate_delivery_otp,
     generate_order_number,
     get_variant_or_404,
+    record_outbox_event,
     resolve_variant_price,
     validate_serviceability,
 )
@@ -64,12 +68,10 @@ def place_b2b_bulk_order(db: Session, user: User, payload: B2BBulkOrderRequest) 
                 status_code=400,
                 detail=f"SKU {variant.sku} must be ordered in case multiples of {variant.case_multiple}",
             )
-        batch = allocate_fefo_batch(db, variant.id, item.quantity)
         unit_price = resolve_variant_price(db, variant, "b2b", item.quantity, business_id=biz.id)
-        line_sub = round(unit_price * item.quantity, 2)
-        line_tax = round(line_sub * product.tax_rate, 2)
-        subtotal += line_sub
-        tax_total += line_tax
+        calc = calculate_line_totals(unit_price, item.quantity, product.tax_rate)
+        subtotal += calc.subtotal
+        tax_total += calc.tax_amount
         lines_data.append(
             {
                 "variant_id": variant.id,
@@ -77,9 +79,9 @@ def place_b2b_bulk_order(db: Session, user: User, payload: B2BBulkOrderRequest) 
                 "product_name": f"{product.name} ({variant.pack_size})",
                 "quantity": item.quantity,
                 "unit_price": unit_price,
-                "tax_amount": line_tax,
-                "line_total": round(line_sub + line_tax, 2),
-                "allocated_batch_id": batch.id,
+                "tax_amount": calc.tax_amount,
+                "line_total": calc.line_total,
+                "allocated_batch_id": None,
             }
         )
 
@@ -100,12 +102,74 @@ def place_b2b_bulk_order(db: Session, user: User, payload: B2BBulkOrderRequest) 
                 status_code=403,
                 detail=f"Order total ({total_amount}) exceeds available credit ({round(available_credit, 2)})",
             )
+
+    needs_approval = payload.require_approval or (total_amount >= settings.B2B_APPROVAL_THRESHOLD)
+    earliest_date, _ = compute_earliest_delivery_date(cutoff_hour_ist=settings.SUBSCRIPTION_CUTOFF_HOUR)
+    req_date = payload.requested_delivery_date or earliest_date
+
+    if needs_approval:
+        order = Order(
+            order_number=generate_order_number("b2b"),
+            channel="b2b",
+            user_id=user.id,
+            business_id=biz.id,
+            branch_id=branch.id,
+            address_snapshot=f"{branch.branch_name}: {branch.ship_to_address}",
+            pin_code=branch.pin_code,
+            delivery_slot=payload.delivery_slot,
+            requested_delivery_date=req_date,
+            po_number=payload.po_number,
+            subtotal=round(subtotal, 2),
+            tax_amount=round(tax_total, 2),
+            total_amount=total_amount,
+            payment_method=payload.payment_method,
+            payment_status="pending",
+            approval_status="pending_approval",
+            status="on_hold",
+            delivery_otp=generate_delivery_otp(),
+        )
+        db.add(order)
+        db.flush()
+        for ld in lines_data:
+            db.add(OrderLine(order_id=order.id, **ld))
+
+        reason = (
+            f"Order total ₹{total_amount} >= approval threshold ₹{settings.B2B_APPROVAL_THRESHOLD}"
+            if total_amount >= settings.B2B_APPROVAL_THRESHOLD
+            else "Manual approval requested by buyer"
+        )
+        req = B2BApprovalRequest(
+            order_id=order.id,
+            business_id=biz.id,
+            requested_by_user_id=user.id,
+            status="pending",
+            threshold_reason=reason,
+        )
+        db.add(req)
+        append_order_status(db, order, "on_hold", f"Awaiting B2B approval: {reason}", user.id)
+        record_outbox_event(
+            db,
+            "b2b.approval.requested",
+            "Order",
+            order.id,
+            {"order_number": order.order_number, "business_id": biz.id, "total_amount": total_amount},
+        )
+        record_audit(db, user.id, "B2B_APPROVAL_REQUESTED", "Order", order.id, reason)
+        db.commit()
+        db.refresh(order)
+        return order
+
+    # Auto-approved path: reserve FEFO batches & finalize credit/invoice
+    for ld in lines_data:
+        batch = allocate_fefo_batch(db, ld["variant_id"], ld["quantity"])
+        ld["allocated_batch_id"] = batch.id
+
+    if payload.payment_method == "credit" and credit_profile:
         credit_profile.used_credit = round(credit_profile.used_credit + total_amount, 2)
         payment_status = "credit_approved"
     else:
         payment_status = "paid"
 
-    req_date = payload.requested_delivery_date or (date.today() + timedelta(days=1))
     order = Order(
         order_number=generate_order_number("b2b"),
         channel="b2b",
@@ -133,7 +197,26 @@ def place_b2b_bulk_order(db: Session, user: User, payload: B2BBulkOrderRequest) 
         db.add(OrderLine(order_id=order.id, **ld))
 
     append_order_status(db, order, "confirmed", f"B2B PO {payload.po_number or 'N/A'} confirmed", user.id)
+    _create_b2b_invoice_and_ledger(db, biz, order, credit_profile)
+    record_outbox_event(
+        db,
+        "b2b.order.placed",
+        "Order",
+        order.id,
+        {"order_number": order.order_number, "po_number": order.po_number, "total_amount": total_amount},
+    )
+    record_audit(db, user.id, "B2B_ORDER_CREATED", "Order", order.id, f"PO={payload.po_number}, Total={total_amount}")
+    db.commit()
+    db.refresh(order)
+    return order
 
+
+def _create_b2b_invoice_and_ledger(
+    db: Session,
+    biz: Business,
+    order: Order,
+    credit_profile: CreditProfile | None,
+) -> None:
     due_date = date.today() + timedelta(days=credit_profile.credit_days if credit_profile else 0)
     db.add(
         Invoice(
@@ -143,7 +226,7 @@ def place_b2b_bulk_order(db: Session, user: User, payload: B2BBulkOrderRequest) 
             subtotal=order.subtotal,
             tax_amount=order.tax_amount,
             total_amount=order.total_amount,
-            status="issued" if payload.payment_method == "credit" else "paid",
+            status="issued" if order.payment_method == "credit" else "paid",
             due_date=due_date,
         )
     )
@@ -152,15 +235,15 @@ def place_b2b_bulk_order(db: Session, user: User, payload: B2BBulkOrderRequest) 
             business_id=biz.id,
             order_id=order.id,
             entry_type="debit",
-            amount=total_amount,
-            reference=f"PO {payload.po_number or order.order_number}",
+            amount=order.total_amount,
+            reference=f"PO {order.po_number or order.order_number}",
         )
     )
-    if payload.payment_method == "online":
+    if order.payment_method == "online":
         db.add(
             Payment(
                 order_id=order.id,
-                amount=total_amount,
+                amount=order.total_amount,
                 method="online",
                 gateway_ref=f"B2B-PAY-{order.order_number}",
                 status="verified",
@@ -168,7 +251,78 @@ def place_b2b_bulk_order(db: Session, user: User, payload: B2BBulkOrderRequest) 
             )
         )
 
-    record_audit(db, user.id, "B2B_ORDER_CREATED", "Order", order.id, f"PO={payload.po_number}, Total={total_amount}")
+
+def decide_b2b_approval(
+    db: Session,
+    user: User,
+    approval_id: int,
+    decision: str,
+    notes: str | None = None,
+) -> tuple[B2BApprovalRequest, Order]:
+    biz = get_verified_business(db, user.id)
+    req = (
+        db.query(B2BApprovalRequest)
+        .filter(B2BApprovalRequest.id == approval_id, B2BApprovalRequest.business_id == biz.id)
+        .first()
+    )
+    if not req:
+        raise HTTPException(status_code=404, detail="Approval request not found")
+    if req.status != "pending":
+        raise HTTPException(status_code=400, detail=f"Approval already decided ({req.status})")
+
+    order = db.query(Order).filter(Order.id == req.order_id).first()
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+
+    req.approver_user_id = user.id
+    req.decision_notes = notes
+    req.decided_at = datetime.now(timezone.utc)
+
+    if decision == "reject":
+        req.status = "rejected"
+        order.approval_status = "rejected"
+        append_order_status(db, order, "cancelled", f"B2B approval rejected: {notes or 'No notes'}", user.id)
+        record_outbox_event(
+            db,
+            "b2b.approval.rejected",
+            "Order",
+            order.id,
+            {"order_number": order.order_number, "notes": notes},
+        )
+        record_audit(db, user.id, "B2B_APPROVAL_REJECTED", "Order", order.id, notes)
+    else:
+        credit_profile = db.query(CreditProfile).filter(CreditProfile.business_id == biz.id).first()
+        if order.payment_method == "credit":
+            if not credit_profile or credit_profile.is_blocked or credit_profile.overdue_amount > 0:
+                raise HTTPException(status_code=403, detail="Credit blocked or overdue")
+            avail = credit_profile.credit_limit - credit_profile.used_credit
+            if order.total_amount > avail:
+                raise HTTPException(status_code=403, detail="Insufficient credit at approval time")
+            credit_profile.used_credit = round(credit_profile.used_credit + order.total_amount, 2)
+            order.payment_status = "credit_approved"
+        else:
+            order.payment_status = "paid"
+
+        for line in order.lines:
+            batch = allocate_fefo_batch(db, line.variant_id, line.quantity)
+            line.allocated_batch_id = batch.id
+
+        req.status = "approved"
+        order.approval_status = "approved"
+        append_order_status(
+            db, order, "confirmed", f"B2B approval granted & FEFO stock reserved ({notes or 'OK'})", user.id
+        )
+        _create_b2b_invoice_and_ledger(db, biz, order, credit_profile)
+        record_outbox_event(
+            db,
+            "b2b.approval.approved",
+            "Order",
+            order.id,
+            {"order_number": order.order_number, "total_amount": order.total_amount},
+        )
+        record_audit(db, user.id, "B2B_APPROVAL_APPROVED", "Order", order.id, notes)
+
     db.commit()
+    db.refresh(req)
     db.refresh(order)
-    return order
+    return req, order

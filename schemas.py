@@ -50,4 +50,24 @@ class B2BBulkOrderRequest(BaseModel):
     requested_delivery_date: Optional[date] = None
     po_number: Optional[str] = None
     payment_method: str = "credit"
+    require_approval: bool = False
     items: list[BulkOrderItem]
+
+
+class ApprovalDecisionRequest(BaseModel):
+    decision: str = Field(..., pattern="^(approve|reject)$")
+    notes: Optional[str] = None
+
+
+class RecurringTemplateCreate(BaseModel):
+    branch_id: int
+    name: str = Field(..., min_length=2, max_length=120)
+    weekdays: str = "Mon,Thu"
+    delivery_slot: str = "06:00-08:00"
+    payment_method: str = "credit"
+    items: list[BulkOrderItem]
+
+
+class TemplateOrderTriggerRequest(BaseModel):
+    po_number: Optional[str] = None
+    requested_delivery_date: Optional[date] = None

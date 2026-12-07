@@ -1,19 +1,27 @@
 """FastAPI Router for B2B Buyer Portal Persona (/api/b2b)."""
 
+import json
 from datetime import datetime, timedelta, timezone
-from fastapi import APIRouter, Depends, HTTPException
+from typing import Optional
+from fastapi import APIRouter, Depends, Header, HTTPException
 from sqlalchemy.orm import Session
 
 from b2b.schemas import (
+    ApprovalDecisionRequest,
     B2BBulkOrderRequest,
     B2BOTPRequest,
     B2BOTPVerify,
     BranchCreate,
+    BulkOrderItem,
     BusinessOnboardRequest,
+    RecurringTemplateCreate,
+    TemplateOrderTriggerRequest,
 )
-from b2b.service import get_verified_business, place_b2b_bulk_order
+from b2b.service import decide_b2b_approval, get_verified_business, place_b2b_bulk_order
 from db.database import get_db
 from db.models import (
+    B2BApprovalRequest,
+    B2BRecurringTemplate,
     Branch,
     Business,
     BusinessDocument,
@@ -26,7 +34,12 @@ from db.models import (
 )
 from shared.config import settings
 from shared.security import create_access_token, generate_otp, record_audit, require_role
-from shared.services import resolve_variant_price, validate_serviceability
+from shared.services import (
+    get_idempotent_response,
+    resolve_variant_price,
+    save_idempotent_response,
+    validate_serviceability,
+)
 
 router = APIRouter(prefix="/api/b2b", tags=["B2B Buyer Portal"])
 
@@ -189,17 +202,165 @@ def b2b_contract_catalog(user: User = Depends(require_role("b2b")), db: Session 
 
 @router.post("/orders")
 def create_b2b_order(
-    payload: B2BBulkOrderRequest, user: User = Depends(require_role("b2b")), db: Session = Depends(get_db)
+    payload: B2BBulkOrderRequest,
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+    user: User = Depends(require_role("b2b")),
+    db: Session = Depends(get_db),
 ):
+    scope = f"b2b_order:{user.id}"
+    cached = get_idempotent_response(db, idempotency_key, scope)
+    if cached:
+        return cached
+
     order = place_b2b_bulk_order(db, user, payload)
-    return {
+    resp = {
         "order_id": order.id,
         "order_number": order.order_number,
         "po_number": order.po_number,
         "total_amount": order.total_amount,
         "payment_status": order.payment_status,
+        "approval_status": order.approval_status,
         "status": order.status,
         "delivery_otp": order.delivery_otp,
+    }
+    if idempotency_key:
+        save_idempotent_response(db, idempotency_key, scope, resp)
+        db.commit()
+    return resp
+
+
+@router.get("/approvals")
+def list_b2b_approvals(user: User = Depends(require_role("b2b")), db: Session = Depends(get_db)):
+    biz = db.query(Business).filter(Business.owner_user_id == user.id).first()
+    if not biz:
+        return []
+    reqs = (
+        db.query(B2BApprovalRequest)
+        .filter(B2BApprovalRequest.business_id == biz.id)
+        .order_by(B2BApprovalRequest.id.desc())
+        .all()
+    )
+    out = []
+    for r in reqs:
+        order = db.query(Order).filter(Order.id == r.order_id).first()
+        out.append(
+            {
+                "approval_id": r.id,
+                "order_id": r.order_id,
+                "order_number": order.order_number if order else None,
+                "po_number": order.po_number if order else None,
+                "total_amount": order.total_amount if order else 0.0,
+                "status": r.status,
+                "threshold_reason": r.threshold_reason,
+                "decision_notes": r.decision_notes,
+                "created_at": r.created_at.isoformat(),
+            }
+        )
+    return out
+
+
+@router.post("/approvals/{approval_id}/decision")
+def review_b2b_approval(
+    approval_id: int,
+    payload: ApprovalDecisionRequest,
+    user: User = Depends(require_role("b2b")),
+    db: Session = Depends(get_db),
+):
+    req, order = decide_b2b_approval(db, user, approval_id, payload.decision, payload.notes)
+    return {
+        "approval_id": req.id,
+        "approval_status": req.status,
+        "order_id": order.id,
+        "order_number": order.order_number,
+        "order_status": order.status,
+        "payment_status": order.payment_status,
+    }
+
+
+@router.get("/templates")
+def list_recurring_templates(user: User = Depends(require_role("b2b")), db: Session = Depends(get_db)):
+    biz = db.query(Business).filter(Business.owner_user_id == user.id).first()
+    if not biz:
+        return []
+    tmpls = (
+        db.query(B2BRecurringTemplate)
+        .filter(B2BRecurringTemplate.business_id == biz.id, B2BRecurringTemplate.is_active.is_(True))
+        .order_by(B2BRecurringTemplate.id.desc())
+        .all()
+    )
+    return [
+        {
+            "id": t.id,
+            "name": t.name,
+            "branch_id": t.branch_id,
+            "weekdays": t.weekdays,
+            "delivery_slot": t.delivery_slot,
+            "payment_method": t.payment_method,
+            "items": json.loads(t.items_json),
+        }
+        for t in tmpls
+    ]
+
+
+@router.post("/templates")
+def create_recurring_template(
+    payload: RecurringTemplateCreate,
+    user: User = Depends(require_role("b2b")),
+    db: Session = Depends(get_db),
+):
+    biz = get_verified_business(db, user.id)
+    branch = db.query(Branch).filter(Branch.id == payload.branch_id, Branch.business_id == biz.id).first()
+    if not branch:
+        raise HTTPException(status_code=404, detail="Business branch not found")
+    tmpl = B2BRecurringTemplate(
+        business_id=biz.id,
+        branch_id=branch.id,
+        name=payload.name,
+        weekdays=payload.weekdays,
+        delivery_slot=payload.delivery_slot,
+        payment_method=payload.payment_method,
+        items_json=json.dumps([i.model_dump() for i in payload.items]),
+    )
+    db.add(tmpl)
+    record_audit(db, user.id, "B2B_TEMPLATE_CREATED", "B2BRecurringTemplate", payload.name)
+    db.commit()
+    db.refresh(tmpl)
+    return {"template_id": tmpl.id, "name": tmpl.name, "weekdays": tmpl.weekdays}
+
+
+@router.post("/templates/{template_id}/order")
+def order_from_template(
+    template_id: int,
+    payload: TemplateOrderTriggerRequest,
+    user: User = Depends(require_role("b2b")),
+    db: Session = Depends(get_db),
+):
+    biz = get_verified_business(db, user.id)
+    tmpl = (
+        db.query(B2BRecurringTemplate)
+        .filter(B2BRecurringTemplate.id == template_id, B2BRecurringTemplate.business_id == biz.id)
+        .first()
+    )
+    if not tmpl:
+        raise HTTPException(status_code=404, detail="Recurring template not found")
+    items = [BulkOrderItem(**i) for i in json.loads(tmpl.items_json)]
+    po_num = payload.po_number or f"PO-TMPL-{tmpl.id}-{datetime.now(timezone.utc).strftime('%y%m%d%H%M')}"
+    order_req = B2BBulkOrderRequest(
+        branch_id=tmpl.branch_id,
+        delivery_slot=tmpl.delivery_slot,
+        requested_delivery_date=payload.requested_delivery_date,
+        po_number=po_num,
+        payment_method=tmpl.payment_method,
+        items=items,
+    )
+    order = place_b2b_bulk_order(db, user, order_req)
+    return {
+        "order_id": order.id,
+        "order_number": order.order_number,
+        "po_number": order.po_number,
+        "total_amount": order.total_amount,
+        "approval_status": order.approval_status,
+        "status": order.status,
     }
 
 
@@ -216,6 +377,7 @@ def list_b2b_orders(user: User = Depends(require_role("b2b")), db: Session = Dep
             "po_number": o.po_number,
             "total_amount": o.total_amount,
             "payment_status": o.payment_status,
+            "approval_status": o.approval_status,
             "status": o.status,
             "delivery_otp": o.delivery_otp,
             "requested_delivery_date": o.requested_delivery_date.isoformat(),
@@ -225,11 +387,18 @@ def list_b2b_orders(user: User = Depends(require_role("b2b")), db: Session = Dep
 
 
 @router.get("/invoices-ledger")
-def get_invoices_and_ledger(user: User = Depends(require_role("b2b")), db: Session = Depends(get_db)):
+def get_invoices_and_ledger(
+    status: Optional[str] = None,
+    user: User = Depends(require_role("b2b")),
+    db: Session = Depends(get_db),
+):
     biz = db.query(Business).filter(Business.owner_user_id == user.id).first()
     if not biz:
         return {"invoices": [], "ledger": []}
-    invoices = db.query(Invoice).filter(Invoice.business_id == biz.id).order_by(Invoice.id.desc()).all()
+    inv_q = db.query(Invoice).filter(Invoice.business_id == biz.id)
+    if status:
+        inv_q = inv_q.filter(Invoice.status == status)
+    invoices = inv_q.order_by(Invoice.id.desc()).all()
     ledger = db.query(LedgerEntry).filter(LedgerEntry.business_id == biz.id).order_by(LedgerEntry.id.desc()).all()
     return {
         "invoices": [
